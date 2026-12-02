@@ -366,11 +366,13 @@ public class MainActivity extends Activity {
         try { v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException ignored) {}
         String spotify = "not installed";
         try { spotify = getPackageManager().getPackageInfo(Hush.SPOTIFY, 0).versionName; } catch (PackageManager.NameNotFoundException ignored) {}
-        StringBuilder fails = new StringBuilder();
+        StringBuilder fails = new StringBuilder(), outcomes = new StringBuilder();
         java.text.SimpleDateFormat time = new java.text.SimpleDateFormat("MM-dd HH:mm", Locale.US);
-        int n = 0;
-        for (Events.Event e : Events.recent(this)) {   // newest first; problems only, without app names
-            if (!Events.FAIL.equals(e.kind) || n++ == 5) continue;
+        int failures = 0, breaks = 0;
+        for (Events.Event e : Events.recent(this)) {   // newest first, without app names
+            if (Events.OUTCOME.equals(e.kind) && breaks++ < 10)
+                outcomes.append("\n  ").append(time.format(new java.util.Date(e.time))).append(' ').append(e.msg);
+            if (!Events.FAIL.equals(e.kind) || failures++ >= 5) continue;
             fails.append("\n  ").append(time.format(new java.util.Date(e.time))).append(' ')
                     .append(e.msg.replaceAll("\\(in (?!Spotify\\))[^)]*\\)", "(in another app)"));
         }
@@ -379,7 +381,8 @@ public class MainActivity extends Activity {
                 + "\nnetwork: " + (HelperControl.onWifi(this) ? "Wi-Fi" : "no Wi-Fi") + ", Android Auto: " + (Car.connected(this) ? "yes" : "no")
                 + "\n" + HelperControl.diagnostics(this) + Xiaomi.diagnostics(this)
                 + "\nad watcher: " + (AdWatcher.connected() ? "connected" : Hush.listenerEnabled(this) ? "allowed, not connected" : "no access")
-                + "\nrecent problems:" + (fails.length() == 0 ? " none" : fails);
+                + "\nrecent problems:" + (fails.length() == 0 ? " none" : fails)
+                + "\nrecent ad break outcomes:" + (outcomes.length() == 0 ? " none" : outcomes);
         android.content.ClipboardManager cm = getSystemService(android.content.ClipboardManager.class);
         cm.setPrimaryClip(android.content.ClipData.newPlainText("Hush diagnostics", report));
         if (Build.VERSION.SDK_INT < 33) toast(R.string.diag_copied);   // Android 13+ shows its own confirmation
