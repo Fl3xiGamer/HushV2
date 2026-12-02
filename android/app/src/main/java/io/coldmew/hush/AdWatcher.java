@@ -42,6 +42,7 @@ public class AdWatcher extends NotificationListenerService {
     // handled only once.
     private static final Object LOCK = new Object();
     private static boolean inBreak, muting;
+    private static AdBreakOutcome outcome;  // guarded by LOCK
 
     @Override public void onListenerConnected() {
         AdWatcher old = instance;
@@ -106,7 +107,11 @@ public class AdWatcher extends NotificationListenerService {
         }
         watched.clear();   // sessions that went away (e.g. Spotify was restarted)
         watched.putAll(keep);
-        if (keep.isEmpty()) { spotify = null; BackgroundAudio.idle(); }   // Spotify is gone
+        if (keep.isEmpty()) {
+            spotify = null;
+            recheck();
+            BackgroundAudio.idle();
+        }
     }
 
     private void changed(MediaController c) {
@@ -118,7 +123,19 @@ public class AdWatcher extends NotificationListenerService {
     // Re-evaluates the current Spotify state, e.g. after a skip finished or Hush was switched.
     static void recheck() {
         AdWatcher w = instance;
-        if (w != null && w.spotify != null) w.check(w.spotify);
+        if (w == null) return;
+        synchronized (LOCK) {
+            MediaController c = w.spotify;
+            if (c != null) w.checkLocked(c);
+            else if (!Skipper.busy()) {
+                finishBreak(w, "Spotify closed");
+                if (muting) {
+                    muting = false;
+                    offlineMute = false;
+                    Hush.unmuteIfNeeded(w);
+                }
+            }
+        }
     }
 
     // Spotify plays on another device (Spotify Connect or Cast: a speaker, TV or computer). Spotify
@@ -259,12 +276,33 @@ public class AdWatcher extends NotificationListenerService {
     // instead; the usual "ad over" check turns the sound back on.
     static void muteInstead(Context c) {
         synchronized (LOCK) {
-            if (muting) return;
+            if (muting || !inBreak) return;
+            Hush.muteAd(c);
             muting = true;
+            if (outcome != null) outcome.muteRequested("Android Auto was busy");
+            new Prefs(c).add(Prefs.MUTED, 1);
+            Hush.refreshNotification(c);
         }
-        Hush.muteAd(c);
-        new Prefs(c).add(Prefs.MUTED, 1);
-        Hush.refreshNotification(c);
+    }
+
+    static void skipFinished(Context c, boolean resumed, String detail) {
+        synchronized (LOCK) {
+            if (outcome == null) return;
+            if (resumed) {
+                outcome.musicResumed(detail);
+                finishBreak(c, "");
+            } else {
+                outcome.skipFailed(detail);
+            }
+        }
+    }
+
+    private static void finishBreak(Context c, String reason) {
+        inBreak = false;
+        if (outcome == null) return;
+        String result = outcome.result(reason);
+        outcome = null;
+        Events.add(c, Events.OUTCOME, result);
     }
 
     @SuppressLint("WrongConstant")   // Spotify-specific metadata keys
@@ -334,7 +372,11 @@ public class AdWatcher extends NotificationListenerService {
         String mode = p.mode();
         // In the car, the user's choice for Android Auto replaces Skip (Mute and Do nothing stay).
         if (ad && Prefs.MODE_RESTART.equals(mode) && Car.connected(this)) mode = p.carMode();
-        if (!ad || !p.enabled() || Prefs.MODE_OFF.equals(mode)) {
+        boolean disabled = !p.enabled() || Prefs.MODE_OFF.equals(mode);
+        // A restart can temporarily report no metadata or a different media session.
+        // Leave the active break with the skipper until it reports the result.
+        if (Skipper.busy()) return;
+        if (!ad || disabled) {
             // A speaker muted for an ad whose music was moved away meanwhile gets its volume back
             // the next time Spotify plays on another device (see Hush.restoreCastVolume).
             if (!ad && !muting && p.castVolume() >= 0) Hush.restoreCastVolume(this);
@@ -344,11 +386,11 @@ public class AdWatcher extends NotificationListenerService {
                 Hush.unmuteIfNeeded(this);
                 Events.add(this, Events.MUTE, "Ad over, sound back on");
             }
-            if (!ad && playing) inBreak = false;
+            if (disabled) finishBreak(this, "ad handling turned off");
+            else if (playing && m != null) finishBreak(this, "playback continued");
             if (!playing && !starting) BackgroundAudio.idle();   // a reset left for when Spotify stops
             return;
         }
-        if (Skipper.busy()) return;   // a restart is in progress; its own checks cover this
         if (!playing && !starting) return;   // a paused ad is left alone until it plays
         // "End of song" sleep timer: an ad means the song is over. Pause now instead of skipping the
         // ad and playing on (Spotify can report the ad before its ID, so onTrack may not have fired).
@@ -356,7 +398,8 @@ public class AdWatcher extends NotificationListenerService {
 
         boolean newBreak = !inBreak;
         inBreak = true;
-        boolean recentFail = System.currentTimeMillis() - Skipper.lastFailAt < 120_000;
+        if (newBreak) outcome = new AdBreakOutcome();
+        boolean recentFail = Skipper.inFailureCooldown();
         boolean skipMode = Prefs.MODE_RESTART.equals(mode);
         // Spotify plays on another device (a speaker, TV or computer through Spotify Connect or
         // Cast): a restart brings the music back on this phone instead (issue #10), so the ad is
@@ -376,7 +419,9 @@ public class AdWatcher extends NotificationListenerService {
         }
         // A break already muted (a skip could not run) stays muted until it is over. The skip starts
         // before anything is written: every millisecond before Spotify stops is heard as the ad.
-        boolean skip = skipMode && Shell.ready() && !recentFail && !muting && !remote;
+        boolean localSkip = skipMode && !remote;
+        boolean backendReady = localSkip && Shell.ready();
+        boolean skip = backendReady && !recentFail && !muting;
         // No internet: a restarted Spotify cannot load the next song, so the music would not come
         // back (seen on Xiaomi with Wi-Fi off). Muting keeps Spotify as it is until the connection
         // returns. Checked last, only when a skip would otherwise start.
@@ -406,12 +451,16 @@ public class AdWatcher extends NotificationListenerService {
             else Hush.muteAd(this);
             offlineMute = offline;
             p.add(Prefs.MUTED, 1);
-            boolean noShizuku = skipMode && !Shell.ready() && !remote;
+            boolean noBackend = localSkip && !backendReady;
+            if (outcome != null) {
+                outcome.muteRequested(remote ? "remote playback" : offline ? "offline"
+                        : !skipMode ? "mute mode" : noBackend ? "skipping helper unavailable" : "restart cooldown");
+            }
             Events.add(this, Events.MUTE, "Ad muted" + (here ? " on this phone (Spotify plays the ad here, then the music goes back to the other device)"
                     : remote ? " on the device Spotify plays on (a skip would move the music to this phone)"
                     : offline ? " (no internet, so a skip could not bring the music back)"
-                    : !skipMode ? "" : noShizuku ? " (skipping not ready)" : " (skip failed)"));
-            if (noShizuku) Hush.skipAlert(this);
+                    : !skipMode ? "" : noBackend ? " (skipping not ready)" : " (restart cooldown)"));
+            if (noBackend) Hush.skipAlert(this);
             Hush.refreshNotification(this);
         }
     }

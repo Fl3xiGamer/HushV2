@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 //    key, starts the helper and waits for it to hand over its Binder.
 //  - Self-healing: if the helper dies, it is started again (at most 3 times in 10 minutes); if that
 //    is not possible, skipping falls back to Mute and one "tap to fix" notification is shown.
+//    Reaching that limit schedules one retry for when the oldest attempt drops out of the window.
 //  - Turning Wireless debugging on (by the user) starts the helper by itself.
 //  - After a reboot (Android turns Wireless debugging off): one "Tap to resume" notification, or,
 //    if the user opted in, an automatic restart followed by the per-phone test: Wireless debugging
@@ -51,6 +52,7 @@ final class HelperControl {
     private static final ExecutorService worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "hush-helper"));
     private static final Handler main = new Handler(Looper.getMainLooper());
     private static final ArrayDeque<Long> restarts = new ArrayDeque<>();
+    private static Runnable deferredRestart;  // guarded by restarts
     private static volatile Result last;
     private static volatile String lastError = "", lastLogged = "";
     private static volatile boolean pending, phoneTestRunning, booting, turnedOn, switching;
@@ -309,6 +311,12 @@ final class HelperControl {
 
     private static void onConnected(Context c) {
         cancelNotice(c);
+        synchronized (restarts) {
+            if (deferredRestart != null) {
+                main.removeCallbacks(deferredRestart);
+                deferredRestart = null;
+            }
+        }
         new Prefs(c).helperBoot(bootCount(c));
         worker.execute(() -> {
             // Background audio for the new backend, and the permission that lets Hush switch
@@ -367,7 +375,7 @@ final class HelperControl {
         long now = SystemClock.elapsedRealtime();
         Prefs p = new Prefs(c);
         synchronized (restarts) {
-            while (!restarts.isEmpty() && now - restarts.peekFirst() > WINDOW) restarts.pollFirst();
+            while (!restarts.isEmpty() && now - restarts.peekFirst() >= WINDOW) restarts.pollFirst();
             if (restarts.size() >= MAX_RESTARTS) {
                 if (Prefs.TEST_SAFE.equals(p.phoneTest()) && !debuggingOn(c) && !p.root()) {
                     // The phone passed the test once but now keeps stopping the helper while
@@ -376,8 +384,21 @@ final class HelperControl {
                     Events.add(c, Events.INFO, "This phone now needs Wireless debugging on to keep skipping ready");
                     restarts.clear();
                 } else {
-                    Events.add(c, Events.FAIL, "Skipping helper keeps stopping; ads are muted until it is fixed");
-                    notifyStopped(c, Result.FAILED);
+                    if (deferredRestart == null) {
+                        long delay = WINDOW - (now - restarts.peekFirst());
+                        deferredRestart = new Runnable() {
+                            @Override public void run() {
+                                synchronized (restarts) {
+                                    if (deferredRestart != this) return;
+                                    deferredRestart = null;
+                                }
+                                if (!HushHelper.ready()) onDied(c);
+                            }
+                        };
+                        main.postDelayed(deferredRestart, delay);
+                        Events.add(c, Events.FAIL, "Skipping helper keeps stopping. Hush will retry after the cooldown.");
+                        notifyStopped(c, Result.FAILED);
+                    }
                     return;
                 }
             }
@@ -386,6 +407,7 @@ final class HelperControl {
         boolean auto = p.autoRestart() && canToggleDebugging(c) && !p.root();
         worker.execute(() -> {
             SystemClock.sleep(1000);
+            if (!wanted(c) || HushHelper.ready() || phoneTestRunning || switching) return;
             Result r = start(c, auto);
             if (r == Result.READY) {
                 Events.add(c, Events.INFO, "Skipping helper restarted");

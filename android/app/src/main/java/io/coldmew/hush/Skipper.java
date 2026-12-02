@@ -37,7 +37,11 @@ import io.coldmew.hush.helper.HushHelper;
 //    ad is remembered and started again if Spotify comes back somewhere else.
 final class Skipper {
     private static final AtomicBoolean busy = new AtomicBoolean();
-    static volatile long lastFailAt;
+    private static volatile long lastFailAt = -120_000;
+
+    static boolean inFailureCooldown() {
+        return SystemClock.elapsedRealtime() - lastFailAt < 120_000;
+    }
     // Only the skip thread uses these (see busy): when music started, and the timeline of the
     // current skip ("session 0.6 s, ready 2.9 s, playing 3.3 s") for the activity log.
     private static long playingAt;
@@ -65,7 +69,11 @@ final class Skipper {
         Context c = ctx.getApplicationContext();
         new Thread(() -> {
             try { run(c, test); }
-            catch (Throwable e) { Events.add(c, Events.FAIL, "Skip error: " + e.getClass().getSimpleName()); }
+            catch (Throwable e) {
+                String why = "restart error: " + e.getClass().getSimpleName();
+                if (!test) recordFailure(c, why);
+                Events.add(c, Events.FAIL, (test ? "Test " : "") + why);
+            }
             finally { busy.set(false); AdWatcher.recheck(); }
         }, "hush-skip").start();
         return true;
@@ -211,13 +219,13 @@ final class Skipper {
             else {
                 prefs.add(Prefs.SKIPPED, 1);
                 prefs.add(Prefs.RESUME_MS, (long) (secs * 1000));
-                Events.add(c, Events.SKIP, "Ad break skipped, music back in " + s + tail);
+                AdWatcher.skipFinished(c, true, s);
+                Log.i(Hush.TAG, "Ad break skipped, music back in " + s + tail);
             }
         } else {
-            if (!test) lastFailAt = System.currentTimeMillis();
             String why = r == Result.AD ? "the ad came back after restarting" : r == Result.NO_SESSION
                     ? "Spotify did not start" : r == Result.ERROR ? "Spotify reported an error" : "Spotify did not resume playback";
-            if (!test) prefs.add(Prefs.FAILED, 1);
+            if (!test) recordFailure(c, why);
             Events.add(c, Events.FAIL, (test ? "Test restart failed: " : "Skip failed: ") + why + " (" + where + ") · steps: " + steps);
             Intent open = c.getPackageManager().getLaunchIntentForPackage(Hush.SPOTIFY);
             if (open != null && r != Result.AD)
@@ -225,6 +233,12 @@ final class Skipper {
                         ? R.string.alert_resume_text_xiaomi : R.string.alert_resume_text), open);
         }
         Hush.refreshNotification(c);
+    }
+
+    private static void recordFailure(Context c, String why) {
+        lastFailAt = SystemClock.elapsedRealtime();
+        new Prefs(c).add(Prefs.FAILED, 1);
+        AdWatcher.skipFinished(c, false, why);
     }
 
     // Presses PLAY on Spotify's new session, alternating three delivery routes until it plays: the

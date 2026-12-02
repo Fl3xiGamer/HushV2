@@ -17,7 +17,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
 // Activity log: kept in memory for the UI and appended to ads.log (private app storage),
 // one line per event: epoch-seconds, HH:mm:ss, kind, message.
 final class Events {
-    static final String SKIP = "SKIP", MUTE = "MUTE", FAIL = "FAIL", INFO = "INFO", AD = "AD";
+    static final String SKIP = "SKIP", MUTE = "MUTE", FAIL = "FAIL", INFO = "INFO", AD = "AD", OUTCOME = "OUTCOME";
     private static final int KEEP = 60;
 
     static final class Event {
